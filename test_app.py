@@ -301,3 +301,24 @@ def test_visibility_and_distinct_worlds():
             male.send_json({'type':'hello','profile':{'nickname':'צופה','age':30,'gender':'male'}})
             while (reply := male.receive_json())['type'] != 'bootstrap': pass
             assert all(u['client_id'] != hidden_id for u in reply['users'])
+
+
+def test_personal_memory_isolation_and_erasure(monkeypatch):
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    tokens = []
+    for nickname in ("זיכרון א", "זיכרון ב"):
+        with client.websocket_connect("/ws") as ws:
+            ws.receive_json()
+            ws.send_json({"type":"hello","profile":{"nickname":nickname,"age":30,"gender":"female"}})
+            while (reply := ws.receive_json())["type"] != "bootstrap": pass
+            tokens.append(reply["identity_token"])
+    def send(i, message):
+        response = client.post("/api/morin", json={"message":message}, headers={"Authorization":"Bearer "+tokens[i]})
+        assert response.status_code == 200
+        return response.json()["reply"]
+    assert client.post("/api/morin", json={"message":"/memory"}).status_code == 401
+    send(0, "/remember test note")
+    assert "test note" in send(0, "/memory")
+    assert "test note" not in send(1, "/memory")
+    send(0, "/clear")
+    assert "test note" not in send(0, "/memory")
