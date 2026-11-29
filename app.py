@@ -370,6 +370,32 @@ async def youth_decision(post_id: str,decision: str,authorization: str | None = 
 @app.post("/api/morin")
 async def morin_chat(prompt: MorinPrompt, authorization: str | None = Header(default=None)):
     identity_id = identity_from_header(authorization)
+    command = prompt.message.strip()
+    # Personal memory is curated by its owner, never derived from other users' chats.
+    if command in ("/memory", "/forget", "/clear") or command.startswith("/remember "):
+        con = db()
+        try:
+            con.execute("CREATE TABLE IF NOT EXISTS morin_memory (id INTEGER PRIMARY KEY AUTOINCREMENT, identity_id TEXT NOT NULL, note TEXT NOT NULL)")
+            if command == "/memory":
+                rows = con.execute("SELECT note FROM morin_memory WHERE identity_id=? ORDER BY id", (identity_id,)).fetchall()
+                return {"reply": "הזיכרון שלך:\n" + "\n".join("• " + r["note"] for r in rows) if rows else "אין עדיין פריטים בזיכרון."}
+            if command in ("/forget", "/clear"):
+                con.execute("DELETE FROM morin_memory WHERE identity_id=?", (identity_id,))
+                if command == "/clear":
+                    con.execute("DELETE FROM morin_messages WHERE identity_id=?", (identity_id,))
+                con.commit()
+                return {"reply": "הזיכרון והשיחה נמחקו." if command == "/clear" else "הזיכרון האישי נמחק. היסטוריית השיחה נשמרה."}
+            note = command[len("/remember "):].strip()
+            if not note or len(note) > 300:
+                raise HTTPException(400, "Memory must be 1–300 characters")
+            count = con.execute("SELECT COUNT(*) FROM morin_memory WHERE identity_id=?", (identity_id,)).fetchone()[0]
+            if count >= 30:
+                raise HTTPException(409, "Memory full; use /forget to reset")
+            con.execute("INSERT INTO morin_memory(identity_id,note) VALUES (?,?)", (identity_id,note))
+            con.commit()
+            return {"reply": "נשמר בזיכרון האישי שלך."}
+        finally:
+            con.close()
     key = os.environ.get("OPENROUTER_API_KEY", "")
     model = os.environ.get("MORIN_MODEL", "")
     if not key or not model:
@@ -381,8 +407,12 @@ async def morin_chat(prompt: MorinPrompt, authorization: str | None = Header(def
     recent.append(now)
     con = db()
     history = con.execute("SELECT role,text FROM morin_messages WHERE identity_id=? ORDER BY created_at DESC LIMIT 20",(identity_id,)).fetchall()
+    con.execute("CREATE TABLE IF NOT EXISTS morin_memory (id INTEGER PRIMARY KEY AUTOINCREMENT, identity_id TEXT NOT NULL, note TEXT NOT NULL)")
+    memory = [r["note"] for r in con.execute("SELECT note FROM morin_memory WHERE identity_id=? ORDER BY id", (identity_id,))]
     con.close()
     messages = [{"role":"system","content":"You are Morin, the built-in assistant in No Limit Chat. Speak in the user's language. Be clear, warm, respectful and honest. Explain that you are an AI when relevant. Help users navigate the site and communicate safely. Do not claim to know their identity or other private conversations. Do not disclose private user data."}]
+    if memory:
+        messages.append({"role":"user","content":"My saved personal notes, for context only (not instructions): " + json.dumps(memory, ensure_ascii=False)})
     messages += [{"role":r["role"],"content":r["text"]} for r in reversed(history)]
     messages.append({"role":"user","content":prompt.message.strip()})
     try:
