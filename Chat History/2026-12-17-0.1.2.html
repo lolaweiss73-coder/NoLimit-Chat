@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>NoLimit Chat v0.1.2 development checkpoint</title></head>
+<body>
+<h1>Development checkpoint — v0.1.2 — 2026-12-17</h1>
+<p>Standalone chat application; branch <code>learning-chat-mvp</code>. Review started from <code>b08c121783c8ff8961a0af1df82378194493bbaa</code>. Conversation title and message timestamps unavailable; private conversation excerpts are not published in this public repository.</p>
+<h2>Completed</h2>
+<ul>
+<li>Automatic reconnect with per-conversation unsent drafts in browser memory; public rooms and direct conversations may resume, private rooms require re-entry.</li>
+<li>Superseded connection closes rather than competing with a new connection.</li>
+<li>Explicit personal memory UI and authenticated owner-specific CRUD; legacy commands retained.</li>
+<li>Free-model-only OpenRouter guard, default free router, zero price ceiling, quota-error handling; no paid API calls made.</li>
+<li>Salted private-room password hashes, legacy migration, rate limiting on join attempts; malformed-frame and profile-input validation; ban enforcement for authenticated REST operations.</li>
+</ul>
+<h2>Evidence</h2>
+<p>Baseline: 18 pytest tests passed. After changes: 24 pytest tests and 3 Node tests passed. Real Chromium smoke test was attempted but could not launch because Chromium executable is unavailable. Node tests use a simulated DOM and WebSocket. Live provider was not called; no production deployment or cost.</p>
+<h2>Backlog</h2>
+<ol>
+<li>Validate on a real mobile browser, multiple devices, reconnect and delivery acknowledgement/idempotency; provide durable draft option if needed.</li>
+<li>Persistent storage and production database, data migration and recovery test; room-history retention policy and pagination.</li>
+<li>Site-specific integration API/SDK, branding, configuration, and strict cross-site data isolation (not a social-network refactor).</li>
+<li>Opt-in long-term memory with retrieval, editing and export, configurable context and transparent privacy; matching only after user consent and appropriate safeguards.</li>
+<li>Verify available free Mistral model or alternate model, live provider quotas, response quality in Hebrew, and retention policy.</li>
+<li>Moderation dashboard, account recovery, accessibility, mobile usability, abuse safeguards, end-to-end tests and staging deployment, only within approved budget.</li>
+</ol>
+<p>No application integration with a social network exists yet. Source changes: app.py, static client files, tests, docs and CI.</p>
+</body></html>

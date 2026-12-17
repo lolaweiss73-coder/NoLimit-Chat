@@ -1,4 +1,4 @@
-# No Limit Chat MVP v0.1.1
+# No Limit Chat MVP v0.1.2
 
 Functional first version of an anonymous, Hebrew-first real-time chat product inspired by the interaction model of Catch Chat, with an original UI.
 
@@ -18,6 +18,16 @@ Functional first version of an anonymous, Hebrew-first real-time chat product in
 - Responsive mobile UI with three tabs.
 - PWA manifest/service worker.
 - Messages are ephemeral/in-memory; room metadata and reports persist in SQLite.
+
+## v0.1.2 changes (2026-12-17)
+
+- Reconnect automatically with exponential backoff after a lost established WebSocket connection; resume the last direct conversation or public room when possible. Private rooms require a password again. Unsent drafts are isolated by conversation in browser memory (not stored across page reloads); submission to the socket does not yet guarantee server receipt.
+- Only one active chat socket per identity. A superseded socket closes and does not reconnect automatically.
+- Accessible personal memory management: view, explicitly add (up to 30 unique notes, 300 characters each), delete individual notes, or clear the entire AI conversation and memory. Authenticated API operations are owner-scoped. Existing command interface remains supported.
+- Free-only AI requests, using the documented OpenRouter free router by default or a specified model with a `:free` suffix. Paid IDs are rejected before any provider request. A zero prompt/completion price ceiling is sent to OpenRouter, and quota errors are shown without switching to a paid model.
+- Private-room passwords are stored as salted PBKDF2-HMAC-SHA256 hashes rather than plaintext. Startup migrates legacy passwords and clears the old column; existing backups may contain old plaintext and must remain private. A private room without a password hash cannot be joined.
+- Invalid JSON and malformed profile selections are handled more safely. Existing tests plus new Python and simulated client regression tests cover the changes.
+- No live AI credentials, public deployment, or production readiness is implied.
 
 ## Current staging baseline
 This repository is the first deployable baseline for No Limit Chat. It is intentionally being put online early so v1 can be built and tested continuously rather than waiting for every v1 feature to be finished first.
@@ -57,7 +67,21 @@ Run `python backup_data.py --data-dir /path/to/persistent-data --output /safe/of
 Set a long random `CHAT_ADMIN_TOKEN` in the server environment. An operator can read pending reports with `GET /api/admin/reports`, mark one reviewed with `POST /api/admin/reports/{id}/review`, or ban its target identity with `POST /api/admin/reports/{id}/ban`. Send `Authorization: Bearer <token>` in each request. These actions require human review. Keep the token out of the frontend and repository. This API is a limited operator interface, not a complete moderation dashboard.
 
 ## Built-in Morin assistant
-Set `OPENROUTER_API_KEY` and `MORIN_MODEL` in the server environment to enable the assistant. The key stays on the server. A user's last 20 Morin messages are sent to the configured provider for context; Morin chats are stored in the application database and only returned to the same identity. Without either setting, the assistant returns a clear unavailable response. Choose a model and provider privacy setting suitable for the site's data before enabling public access, and set an API key spending limit. The test suite mocks provider calls and does not exercise the live provider.
+Set `OPENROUTER_API_KEY` on the server. Optionally set `MORIN_MODEL` to a currently available OpenRouter model ID ending in `:free`; the default is `openrouter/free`, which can choose different free models. Paid model IDs are rejected. Free usage is rate-limited and not guaranteed to be available. No paid fallback is configured. Use a restricted key with spending protections and check provider privacy/retention before using real conversations. Official free-model overview: https://openrouter.ai/collections/free-models.
+
+The key stays on the server. A user's last 20 Morin messages and explicitly saved personal notes are sent to the configured provider for context; Morin chats are stored in the application database and only returned to the same identity. The API rejects missing credentials and paid model IDs. The test suite mocks provider calls and does not exercise the live provider.
+
+Personal memory can be managed in the assistant panel without making a model call. The authenticated REST API supports `GET /api/morin/memory`, `POST /api/morin/memory` (JSON with a `note` string), and `DELETE /api/morin/memory/{note_id}`. The existing `/remember`, `/memory`, `/forget`, and `/clear` commands remain supported. This is explicit user-controlled memory, not silent analysis of users' conversations.
+
+## Tests
+
+```bash
+python -m pip install -r requirements.txt pytest
+python -m pytest -q
+node --test test_client.js
+```
+
+The Node test suite runs JavaScript handlers against simulated DOM and WebSocket objects; a real-browser test remains a separate requirement.
 
 ## No Shame area
 The youth text forum is disabled by default. `YOUTH_ENABLED=1` exposes `/youth` and two separate age bands (13–15 and 16–17). It has no direct messages or media endpoints. Posts containing possible contact details or grooming patterns are held for review; the admin queue is `/api/admin/youth-queue`. Contact details cannot be approved for publication. Age is self-declared and pattern checks have gaps; this is not a verified safe environment yet. Staffed moderation, abuse escalation, adversarial testing and stronger age separation are required before enabling this area for real users. The youth session is separate from the adult identity token.

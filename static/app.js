@@ -1,6 +1,7 @@
 const $ = (s) => document.querySelector(s);
 const state = {
   ws: null, clientId: null, self: null, users: [], rooms: [], active: {type:'room', id:'general'},
+  ready:false, profile:null, retryTimer:null, retryAttempt:0, drafts:new Map(),
   messages: new Map(), ignored: new Set(JSON.parse(localStorage.getItem('ignoredUsers') || '[]')),
   blocked: new Set(), dnd: false, inbox: [], friends: [], mentions: [], composingMentions: [],
 };
@@ -59,26 +60,84 @@ function loadSaved(){
 }
 loadSaved();
 
-function connect(profile){
-  const proto = location.protocol==='https:'?'wss':'ws';
-  state.ws = new WebSocket(`${proto}://${location.host}/ws`);
-  state.ws.onopen=()=>state.ws.send(JSON.stringify({type:'hello',profile,identity_token:localStorage.getItem('chatIdentityToken')}));
-  state.ws.onmessage=(e)=>handle(JSON.parse(e.data));
-  state.ws.onclose=()=>{ $('#statusDot').classList.remove('online'); toast('החיבור נותק'); };
+function connectionStatus(label,ready=false){
+  state.ready=ready;
+  $('#statusDot').classList.toggle('online',ready);
+  $('#connectionState').textContent=label;
+  $('#sendBtn').disabled=!ready;
+  $('#roomPhotoInput').disabled=!ready;
+  $('#contactCardBtn').disabled=!ready;
+  $('#enterBtn').disabled=!ready&&state.ws?.readyState===WebSocket.CONNECTING;
 }
-
-function send(payload){ if(state.ws?.readyState===WebSocket.OPEN) state.ws.send(JSON.stringify(payload)); }
+function connect(profile){
+  state.profile=profile;
+  clearTimeout(state.retryTimer);
+  state.retryTimer=null;
+  if(state.ws && [WebSocket.OPEN,WebSocket.CONNECTING].includes(state.ws.readyState))return;
+  const proto = location.protocol==='https:'?'wss':'ws';
+  connectionStatus(state.retryAttempt?'מתחבר מחדש…':'מתחבר…');
+  const socket=new WebSocket(`${proto}://${location.host}/ws`);
+  state.ws=socket;
+  $('#enterBtn').disabled=true;
+  socket.onopen=()=>{if(state.ws===socket)socket.send(JSON.stringify({type:'hello',profile:state.profile,identity_token:localStorage.getItem('chatIdentityToken')}));};
+  socket.onmessage=(e)=>{if(state.ws!==socket)return;try{handle(JSON.parse(e.data));}catch{toast('התקבלה הודעה לא תקינה');}};
+  socket.onclose=(event)=>{
+    if(state.ws!==socket)return;
+    state.ws=null;
+    const wasConnected=Boolean(state.self);
+    connectionStatus('לא מחובר');
+    if(event.code===4001){
+      state.profile=null; state.retryAttempt=0;
+      openModal('gate'); $('#gateError').textContent='החשבון מחובר בחלון אחר. אפשר להתחבר מחדש מכאן.';
+      return;
+    }
+    if(!wasConnected||!state.profile){if(!$('#gateError').textContent)$('#gateError').textContent='לא ניתן להתחבר כרגע. נסה שוב.';openModal('gate');return;}
+    const delay=Math.min(15000,1000*2**Math.min(state.retryAttempt++,4));
+    connectionStatus('מתחבר מחדש…');
+    state.retryTimer=setTimeout(()=>{if(state.profile)connect(state.profile);},delay);
+  };
+}
+function send(payload){
+  if(!state.ready||state.ws?.readyState!==WebSocket.OPEN){
+    if(payload.type!=='typing')toast('אין חיבור. הטקסט שלא נשלח נשמר כטיוטה.');
+    return false;
+  }
+  try{state.ws.send(JSON.stringify(payload));return true;}catch{toast('השליחה נכשלה, נסה שוב');return false;}
+}
+function activateConversation(type,id){
+  state.drafts.set(keyForActive(),$('#messageInput').value);
+  state.active={type,id};
+  $('#messageInput').value=state.drafts.get(keyForActive())||'';
+  state.composingMentions=[];
+  $('#mentionSuggestions').classList.add('hidden');
+}
+connectionStatus('לא מחובר');
 
 function handle(m){
-  if(m.type==='connected'){ state.clientId=m.client_id; $('#statusDot').classList.add('online'); }
+  if(m.type==='connected'){ state.clientId=m.client_id; }
   else if(m.type==='bootstrap'){
-    state.self=m.self; state.users=m.users; state.rooms=m.rooms; state.inbox=m.inbox||[]; state.friends=m.friends||[];state.mentions=m.mentions||[]; state.active={type:'room',id:m.active_room};
+    const previous=state.self, active={...state.active};
+    if(previous&&previous.identity_id!==m.self.identity_id){
+      state.messages.clear();state.drafts.clear();$('#messageInput').value='';state.blocked.clear();
+      toast('נוצרה זהות חדשה; הטיוטות של הזהות הקודמת לא יועברו.');
+    }
+    state.self=m.self; state.users=m.users; state.rooms=m.rooms; state.inbox=m.inbox||[]; state.friends=m.friends||[];state.mentions=m.mentions||[];
+    activateConversation('room',m.active_room);
+    connectionStatus('מחובר',true);state.retryAttempt=0;
     localStorage.setItem('chatIdentityToken',m.identity_token);
-    $('#dmPolicy').value=state.self.dm_policy||'any'; $('#profileDescription').value=state.self.description||'';$('#visibleTo').value=state.self.visible_to||'all';$('#mentionPolicy').value=state.self.mention_policy||'all';document.querySelectorAll('[name=world]').forEach(el=>el.checked=(state.self.worlds||[]).includes(el.value));closeModal('gate'); renderAll();
+    $('#dmPolicy').value=state.self.dm_policy||'any'; $('#profileDescription').value=state.self.description||'';$('#visibleTo').value=state.self.visible_to||'all';$('#mentionPolicy').value=state.self.mention_policy||'all';document.querySelectorAll('[name=world]').forEach(el=>el.checked=(state.self.worlds||[]).includes(el.value));closeModal('gate'); $('#gateError').textContent=''; renderAll();
+    if(previous&&previous.identity_id===m.self.identity_id){
+      if(active.type==='dm'){openConversation(active.id);}
+      else if(active.id!==m.active_room){
+        const room=state.rooms.find(r=>r.id===active.id);
+        if(room&&!room.is_private)send({type:'join_room',room_id:active.id,password:''});
+        else if(room?.is_private)toast('חדר פרטי דורש כניסה מחדש עם סיסמה.');
+      }
+    }
   }
   else if(m.type==='presence'){ state.users=m.users; renderUsers(); renderInbox(); $('#onlineCount').textContent=`${state.users.length} מחוברים`; }
   else if(m.type==='rooms'){ state.rooms=m.rooms; renderRooms(); }
-  else if(m.type==='joined_room'){ state.active={type:'room',id:m.room_id}; renderConversation(); showPanel('chatPanel'); }
+  else if(m.type==='joined_room'){ activateConversation('room',m.room_id); renderConversation(); showPanel('chatPanel'); }
   else if(m.type==='room_created'){ joinRoom(m.room_id); }
   else if(m.type==='room_message'){
     const k='room:'+m.room_id; if(!state.messages.has(k)) state.messages.set(k,[]); state.messages.get(k).push(m.message);
@@ -97,9 +156,9 @@ function handle(m){
   else if(m.type==='friends'){state.friends=m.friends;renderFriends();}
   else if(m.type==='mentions'){state.mentions=m.mentions;renderMentions();if(m.mentions.some(i=>!i.read_at))toast('תיוג חדש בחדר');}
   else if(m.type==='blocked'){ state.blocked.add(m.target_id); closeModal('userModal'); renderUsers(); toast('המשתמש נחסם'); }
-  else if(m.type==='blocked_by'){ state.blocked.add(m.target_id); renderUsers(); if(state.active.type==='dm'&&state.active.id===m.target_id){state.active={type:'room',id:'general'};renderConversation();} toast('התקשורת עם משתמש נחסמה'); }
+  else if(m.type==='blocked_by'){ state.blocked.add(m.target_id); renderUsers(); if(state.active.type==='dm'&&state.active.id===m.target_id){activateConversation('room','general');renderConversation();} toast('התקשורת עם משתמש נחסמה'); }
   else if(m.type==='report_received'){ toast('הדיווח התקבל'); closeModal('userModal'); }
-  else if(m.type==='error'){ toast(m.message||'אירעה שגיאה'); }
+  else if(m.type==='error'){ toast(m.message||'אירעה שגיאה'); if(!state.ready){$('#gateError').textContent=m.message;state.profile=null;state.ws?.close();} }
 }
 
 function renderAll(){ renderRooms(); renderUsers(); renderInbox(); renderFriends(); renderMentions(); renderConversation(); $('#onlineCount').textContent=`${state.users.length} מחוברים`; }
@@ -118,7 +177,7 @@ function renderInbox(){
   $('#inboxList').innerHTML=state.inbox.map(i=>`<div class="user-row" data-inbox="${escapeHtml(i.identity_id)}"><div class="row-main"><div class="row-title">${escapeHtml(i.nickname)}</div></div>${i.unread?`<span class="badge">${i.unread} חדשות</span>`:''}</div>`).join('')||'<p class="muted" style="padding:12px">עדיין אין הודעות.</p>';
   document.querySelectorAll('[data-inbox]').forEach(el=>el.onclick=()=>openConversation(el.dataset.inbox));
 }
-function openConversation(id){state.active={type:'dm',id};send({type:'conversation',identity_id:id});renderConversation();showPanel('chatPanel');}
+function openConversation(id){if(!send({type:'conversation',identity_id:id}))return;activateConversation('dm',id);renderConversation();showPanel('chatPanel');}
 function renderRooms(){
   $('#roomsList').innerHTML=state.rooms.map(r=>`<div class="room-row" data-room="${r.id}"><div class="row-main"><div class="row-title">${escapeHtml(r.name)} ${r.is_private?'🔒':''}</div><div class="row-sub">${escapeHtml(r.description||'')} · ${r.online||0} מחוברים</div></div><span class="badge">${r.min_age}-${r.max_age}</span></div>`).join('');
   document.querySelectorAll('[data-room]').forEach(el=>el.onclick=()=>joinRoom(el.dataset.room));
@@ -183,11 +242,16 @@ function showPanel(id){ document.querySelectorAll('.panel').forEach(p=>p.classLi
 $('#enterBtn').onclick=()=>{
   const p={nickname:$('#nickname').value.trim(),age:Number($('#age').value),gender:$('#gender').value,interested_in:$('#interestedIn').value,region:$('#region').value,relationship_status:$('#relationshipStatus').value,dm_policy:'any',dnd:false};
   if(!$('#adultConfirm').checked){$('#gateError').textContent='צריך לאשר גיל 18+';return;}
-  if(!p.nickname||p.age<18||!p.gender){$('#gateError').textContent='צריך כינוי, גיל 18+ ומגדר';return;}
+  if(!p.nickname||p.age<18||p.age>99||!p.gender){$('#gateError').textContent='צריך כינוי, גיל 18+ ומגדר';return;}
   if($('#rememberMe').checked) localStorage.setItem('chatProfile',JSON.stringify(p)); else localStorage.removeItem('chatProfile');
   connect(p);
 };
-$('#sendBtn').onclick=()=>{const text=$('#messageInput').value.trim();if(!text)return;if(state.active.type==='room')send({type:'room_message',room_id:state.active.id,text,mentions:state.composingMentions.filter(m=>text.includes('@'+m.nickname)).map(m=>m.identity_id)});else send({type:'dm',identity_id:state.active.id,text});$('#messageInput').value='';state.composingMentions=[];$('#mentionSuggestions').classList.add('hidden');};
+$('#sendBtn').onclick=()=>{
+  const input=$('#messageInput'),text=input.value.trim();if(!text)return;
+  const sent=state.active.type==='room'?send({type:'room_message',room_id:state.active.id,text,mentions:state.composingMentions.filter(m=>text.includes('@'+m.nickname)).map(m=>m.identity_id)}):send({type:'dm',identity_id:state.active.id,text});
+  if(!sent)return;
+  input.value='';state.drafts.delete(keyForActive());state.composingMentions=[];$('#mentionSuggestions').classList.add('hidden');
+};
 $('#messageInput').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();$('#sendBtn').click();}});
 let lastTyping=0;$('#messageInput').addEventListener('input',()=>{
   if(state.active.type==='dm'&&Date.now()-lastTyping>1500){send({type:'typing',identity_id:state.active.id});lastTyping=Date.now();}
@@ -202,8 +266,47 @@ let lastTyping=0;$('#messageInput').addEventListener('input',()=>{
 $('#roomPhotoInput').onchange=async()=>{const file=$('#roomPhotoInput').files[0];if(!file||state.active.type!=='room')return;const form=new FormData();form.append('file',file);const response=await fetch('/api/photos?visibility=public',{method:'POST',headers:authHeaders(),body:form});if(response.ok){const photo=await response.json();send({type:'room_message',room_id:state.active.id,text:$('#messageInput').value.trim(),photo_id:photo.id});$('#messageInput').value='';}else toast('העלאת התמונה נכשלה');$('#roomPhotoInput').value='';};
 $('#contactCardBtn').onclick=()=>{if(state.active.type!=='dm'){toast('כרטיס קשר נשלח בשיחה פרטית');return;}const kind=prompt('סוג: phone, whatsapp, telegram, email, website');if(!['phone','whatsapp','telegram','email','website'].includes(kind))return;const value=prompt('פרט הקשר');if(value)send({type:'dm',identity_id:state.active.id,contact_card:{kind,value}});};
 function appendMorin(role,message){const item=document.createElement('div');item.className='msg '+(role==='user'?'me':'');item.textContent=(role==='assistant'?'מורין: ':'אני: ')+message;$('#morinHistory').append(item);$('#morinHistory').scrollTop=$('#morinHistory').scrollHeight;}
-$('#morinBtn').onclick=async()=>{openModal('morinModal');$('#morinHistory').replaceChildren();try{const r=await fetch('/api/morin/history',{headers:authHeaders()});if(r.ok)for(const m of await r.json())appendMorin(m.role,m.text);}catch{toast('לא ניתן לטעון שיחה');}};
-$('#morinSend').onclick=async()=>{const input=$('#morinInput'),message=input.value.trim();if(!message)return;input.value='';appendMorin('user',message);$('#morinSend').disabled=true;try{const response=await fetch('/api/morin',{method:'POST',headers:{...authHeaders(),'Content-Type':'application/json'},body:JSON.stringify({message})});if(!response.ok)throw Error(response.status===503?'מורין עדיין לא מחוברת לספק AI':'מורין אינה זמינה כרגע');appendMorin('assistant',(await response.json()).reply);}catch(error){toast(error.message);}finally{$('#morinSend').disabled=false;}};
+async function morinMemory(){
+  const list=$('#memoryList');list.replaceChildren();
+  try{
+    const r=await fetch('/api/morin/memory',{headers:authHeaders(),cache:'no-store'});
+    if(!r.ok)throw Error();
+    const items=await r.json();
+    if(!items.length){list.textContent='אין עדיין פריטים בזיכרון.';return;}
+    for(const item of items){
+      const row=document.createElement('div');row.className='memory-row';
+      const note=document.createElement('span');note.textContent=item.note;
+      const button=document.createElement('button');button.className='ghost';button.textContent='מחק';button.setAttribute('aria-label','מחיקת הפריט מהזיכרון');
+      button.onclick=async()=>{button.disabled=true;try{const d=await fetch('/api/morin/memory/'+encodeURIComponent(item.id),{method:'DELETE',headers:authHeaders()});if(!d.ok)throw Error();await morinMemory();}catch{toast('מחיקת הפריט נכשלה');button.disabled=false;}};
+      row.append(note,button);list.append(row);
+    }
+  }catch{list.textContent='לא ניתן לטעון את הזיכרון כרגע.';}
+}
+$('#memoryAddBtn').onclick=async()=>{
+  const input=$('#memoryInput'),btn=$('#memoryAddBtn'),note=input.value.trim();if(!note)return;
+  btn.disabled=true;
+  try{
+    const r=await fetch('/api/morin/memory',{method:'POST',headers:{...authHeaders(),'Content-Type':'application/json'},body:JSON.stringify({note})});
+    if(!r.ok)throw Error(r.status===409?'הזיכרון מלא. אפשר למחוק פריט ישן.':'שמירת הזיכרון נכשלה');
+    input.value='';await morinMemory();toast('נשמר בזיכרון');
+  }catch(e){toast(e.message);}finally{btn.disabled=false;}
+};
+$('#morinClearBtn').onclick=async()=>{
+  if($('#morinSend').disabled){toast('יש להמתין לסיום התשובה');return;}
+  if(!confirm('למחוק את כל הזיכרון והיסטוריית השיחה עם מורין? הפעולה אינה הפיכה.'))return;
+  const btn=$('#morinClearBtn');btn.disabled=true;$('#morinSend').disabled=true;
+  try{
+    const r=await fetch('/api/morin',{method:'POST',headers:{...authHeaders(),'Content-Type':'application/json'},body:JSON.stringify({message:'/clear'})});
+    if(!r.ok)throw Error();
+    $('#morinHistory').replaceChildren();await morinMemory();toast('השיחה והזיכרון נמחקו');
+  }catch{toast('המחיקה נכשלה');}finally{btn.disabled=false;$('#morinSend').disabled=false;}
+};
+$('#morinBtn').onclick=async()=>{
+  if(!state.self){toast('יש להתחבר קודם');return;}
+  openModal('morinModal');$('#morinHistory').replaceChildren();morinMemory();
+  try{const r=await fetch('/api/morin/history',{headers:authHeaders(),cache:'no-store'});if(r.ok)for(const m of await r.json())appendMorin(m.role,m.text);else throw Error();}catch{toast('לא ניתן לטעון שיחה');}
+};
+$('#morinSend').onclick=async()=>{const input=$('#morinInput'),message=input.value.trim();if(!message)return;input.value='';appendMorin('user',message);$('#morinSend').disabled=true;try{const response=await fetch('/api/morin',{method:'POST',headers:{...authHeaders(),'Content-Type':'application/json'},body:JSON.stringify({message})});if(!response.ok)throw Error(response.status===503?'מורין עדיין לא מחוברת למודל חינמי':response.status===429?'מכסת השימוש החינמית זמנית אינה זמינה. נסה מאוחר יותר.':'מורין אינה זמינה כרגע');appendMorin('assistant',(await response.json()).reply);if(message.startsWith('/'))await morinMemory();}catch(error){if(!input.value)input.value=message;toast(error.message);}finally{$('#morinSend').disabled=false;}};
 $('#userSearch').oninput=renderUsers; $('#userSort').onchange=renderUsers;
 $('#worldFilter').onchange=renderUsers;
 $('#settingsBtn').onclick=()=>openModal('settingsModal');

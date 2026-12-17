@@ -13,3 +13,6 @@ This directory records development checkpoints. Full conversations and sensitive
 
 ### Scope clarification (2026-12-17)
 The social network has not been built yet and is not connected to the chat. There is nothing to separate or extract from it. NoLimit Chat is already the standalone project; develop it directly for eventual integration into multiple websites, including the future NoLimit social network and Yedid Nefesh. No social-network refactor is required. This clarification supersedes any earlier proposed separation step.
+
+## 2026-12-17 — v0.1.2 development checkpoint
+[Development checkpoint and prioritized backlog](2026-12-17-0.1.2.html). The existing standalone chat was improved directly: reconnect and per-conversation drafts, explicit personal-memory management, free-only AI routing, private-room password migration and validation. The baseline passed 18 Python tests and the updated code passed 24 Python and 3 simulated client tests. A real browser could not be launched in the environment; live AI and deployment remain unverified. No charges were created.

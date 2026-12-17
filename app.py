@@ -30,7 +30,7 @@ STATIC_DIR = BASE_DIR / "static"
 UPLOAD_DIR = DATA_DIR / "uploads"
 UPLOAD_DIR.mkdir(exist_ok=True)
 
-app = FastAPI(title="No Limit Chat", version="0.1.1")
+app = FastAPI(title="No Limit Chat", version="0.1.2")
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
@@ -39,6 +39,29 @@ def db() -> sqlite3.Connection:
     con.row_factory = sqlite3.Row
     return con
 
+
+ROOM_PASSWORD_ROUNDS = 600_000
+
+def hash_room_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, ROOM_PASSWORD_ROUNDS)
+    return f"{salt.hex()}:{digest.hex()}"
+
+def verify_room_password(password: str, encoded: str) -> bool:
+    try:
+        salt_hex, digest_hex = encoded.split(":")
+        salt, expected = bytes.fromhex(salt_hex), bytes.fromhex(digest_hex)
+        if len(salt) != 16 or len(expected) != 32:
+            return False
+        actual = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, ROOM_PASSWORD_ROUNDS)
+        return secrets.compare_digest(actual, expected)
+    except (ValueError, TypeError):
+        return False
+
+REGIONS = {"unspecified", "center", "sharon", "jerusalem", "north", "south", "all"}
+RELATIONSHIPS = {"unspecified", "single", "relationship", "married", "open", "poly", "complicated", "all"}
+def option(value: Any, choices: set[str], default: str) -> str:
+    return value if isinstance(value, str) and value in choices else default
 
 def init_db() -> None:
     con = db()
@@ -59,6 +82,12 @@ def init_db() -> None:
         )
         """
     )
+    # Migrate existing private-room passwords; the old column remains empty for compatibility.
+    if "password_hash" not in {column[1] for column in con.execute("PRAGMA table_info(rooms)")}:
+        con.execute("ALTER TABLE rooms ADD COLUMN password_hash TEXT NOT NULL DEFAULT ''")
+    for row in con.execute("SELECT id,password FROM rooms WHERE is_private=1 AND password<>'' AND password_hash=''").fetchall():
+        con.execute("UPDATE rooms SET password_hash=?,password='' WHERE id=?", (hash_room_password(row["password"]), row["id"]))
+    con.execute("UPDATE rooms SET password='' WHERE password<>''")
     con.execute(
         """
         CREATE TABLE IF NOT EXISTS reports (
@@ -80,6 +109,8 @@ def init_db() -> None:
     if "mention_policy" not in {entry[1] for entry in con.execute("PRAGMA table_info(identities)")}:
         con.execute("ALTER TABLE identities ADD COLUMN mention_policy TEXT NOT NULL DEFAULT 'all'")
     con.execute("CREATE TABLE IF NOT EXISTS mentions (id TEXT PRIMARY KEY, recipient_id TEXT NOT NULL, sender_id TEXT NOT NULL, room_id TEXT NOT NULL, text TEXT NOT NULL, created_at REAL NOT NULL, read_at REAL)")
+    con.execute("CREATE TABLE IF NOT EXISTS morin_memory (id INTEGER PRIMARY KEY AUTOINCREMENT, identity_id TEXT NOT NULL, note TEXT NOT NULL)")
+    con.execute("CREATE INDEX IF NOT EXISTS morin_memory_owner ON morin_memory(identity_id,id)")
     con.execute("CREATE TABLE IF NOT EXISTS morin_messages (id TEXT PRIMARY KEY, identity_id TEXT NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL, created_at REAL NOT NULL)")
     con.execute("CREATE TABLE IF NOT EXISTS youth_identities (id TEXT PRIMARY KEY, token_hash TEXT UNIQUE NOT NULL, age_band TEXT NOT NULL, created_at REAL NOT NULL)")
     con.execute("CREATE TABLE IF NOT EXISTS youth_posts (id TEXT PRIMARY KEY, author_id TEXT NOT NULL, age_band TEXT NOT NULL, text TEXT NOT NULL, status TEXT NOT NULL, flag_reason TEXT, created_at REAL NOT NULL)")
@@ -252,7 +283,7 @@ class Hub:
         gender = profile.get("gender", "")
         region = profile.get("region", "")
         status = profile.get("relationship_status", "")
-        if row["is_private"] and row["password"] and password != row["password"]:
+        if row["is_private"] and (len(password) > 100 or not verify_room_password(password, row["password_hash"])):
             return False, "סיסמה שגויה"
         if row["allowed_gender"] != "all" and gender != row["allowed_gender"]:
             return False, "החדר מוגבל למגדר אחר"
@@ -272,6 +303,45 @@ morin_request_times: dict[str, deque[float]] = defaultdict(deque)
 class MorinPrompt(BaseModel):
     message: str = Field(min_length=1,max_length=2000)
 
+
+class MemoryNote(BaseModel):
+    note: str = Field(min_length=1,max_length=300)
+
+def morin_model() -> str:
+    return os.environ.get("MORIN_MODEL", "openrouter/free").strip()
+
+def free_model_allowed(model: str) -> bool:
+    return model == "openrouter/free" or (model.endswith(":free") and "/" in model and not any(c.isspace() for c in model))
+
+def morin_configured() -> bool:
+    return bool(os.environ.get("OPENROUTER_API_KEY", "").strip() and free_model_allowed(morin_model()))
+
+def memory_items(identity_id: str) -> list[dict[str, Any]]:
+    con = db()
+    try:
+        return [dict(r) for r in con.execute("SELECT id,note FROM morin_memory WHERE identity_id=? ORDER BY id", (identity_id,))]
+    finally:
+        con.close()
+
+def remember_item(identity_id: str, raw_note: str) -> dict[str, Any]:
+    note = raw_note.strip()
+    if not note or len(note) > 300:
+        raise HTTPException(400, "Memory must be 1–300 characters")
+    con = db()
+    try:
+        con.execute("BEGIN IMMEDIATE")
+        existing = con.execute("SELECT id,note FROM morin_memory WHERE identity_id=? AND note=?", (identity_id,note)).fetchone()
+        if existing:
+            return dict(existing)
+        count = con.execute("SELECT COUNT(*) FROM morin_memory WHERE identity_id=?", (identity_id,)).fetchone()[0]
+        if count >= 30:
+            raise HTTPException(409, "Memory full; delete an item first")
+        cursor = con.execute("INSERT INTO morin_memory(identity_id,note) VALUES (?,?)", (identity_id,note))
+        result = {"id": cursor.lastrowid, "note": note}
+        con.commit()
+        return result
+    finally:
+        con.close()
 
 class YouthJoin(BaseModel):
     age: int = Field(ge=13,le=17)
@@ -371,35 +441,31 @@ async def youth_decision(post_id: str,decision: str,authorization: str | None = 
 async def morin_chat(prompt: MorinPrompt, authorization: str | None = Header(default=None)):
     identity_id = identity_from_header(authorization)
     command = prompt.message.strip()
-    # Personal memory is curated by its owner, never derived from other users' chats.
-    if command in ("/memory", "/forget", "/clear") or command.startswith("/remember "):
+    # Personal memory is curated by its owner; only explicit user requests are stored.
+    if command == "/memory":
+        items = memory_items(identity_id)
+        return {"reply": "הזיכרון שלך:\n" + "\n".join("• " + r["note"] for r in items) if items else "אין עדיין פריטים בזיכרון."}
+    if command in ("/forget", "/clear"):
         con = db()
         try:
-            con.execute("CREATE TABLE IF NOT EXISTS morin_memory (id INTEGER PRIMARY KEY AUTOINCREMENT, identity_id TEXT NOT NULL, note TEXT NOT NULL)")
-            if command == "/memory":
-                rows = con.execute("SELECT note FROM morin_memory WHERE identity_id=? ORDER BY id", (identity_id,)).fetchall()
-                return {"reply": "הזיכרון שלך:\n" + "\n".join("• " + r["note"] for r in rows) if rows else "אין עדיין פריטים בזיכרון."}
-            if command in ("/forget", "/clear"):
-                con.execute("DELETE FROM morin_memory WHERE identity_id=?", (identity_id,))
-                if command == "/clear":
-                    con.execute("DELETE FROM morin_messages WHERE identity_id=?", (identity_id,))
-                con.commit()
-                return {"reply": "הזיכרון והשיחה נמחקו." if command == "/clear" else "הזיכרון האישי נמחק. היסטוריית השיחה נשמרה."}
-            note = command[len("/remember "):].strip()
-            if not note or len(note) > 300:
-                raise HTTPException(400, "Memory must be 1–300 characters")
-            count = con.execute("SELECT COUNT(*) FROM morin_memory WHERE identity_id=?", (identity_id,)).fetchone()[0]
-            if count >= 30:
-                raise HTTPException(409, "Memory full; use /forget to reset")
-            con.execute("INSERT INTO morin_memory(identity_id,note) VALUES (?,?)", (identity_id,note))
+            con.execute("DELETE FROM morin_memory WHERE identity_id=?", (identity_id,))
+            if command == "/clear":
+                con.execute("DELETE FROM morin_messages WHERE identity_id=?", (identity_id,))
             con.commit()
-            return {"reply": "נשמר בזיכרון האישי שלך."}
+            return {"reply": "הזיכרון והשיחה נמחקו." if command == "/clear" else "הזיכרון האישי נמחק. היסטוריית השיחה נשמרה."}
         finally:
             con.close()
-    key = os.environ.get("OPENROUTER_API_KEY", "")
-    model = os.environ.get("MORIN_MODEL", "")
-    if not key or not model:
+    if command == "/remember" or command.startswith("/remember "):
+        remember_item(identity_id, command[len("/remember"):])
+        return {"reply": "נשמר בזיכרון האישי שלך."}
+    if not command:
+        raise HTTPException(400, "Message is empty")
+    key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    model = morin_model()
+    if not key:
         raise HTTPException(503, "Morin is not configured")
+    if not free_model_allowed(model):
+        raise HTTPException(503, "Only free AI models are enabled")
     now = time.monotonic()
     recent = morin_request_times[identity_id]
     while recent and recent[0] < now - 3600: recent.popleft()
@@ -407,7 +473,6 @@ async def morin_chat(prompt: MorinPrompt, authorization: str | None = Header(def
     recent.append(now)
     con = db()
     history = con.execute("SELECT role,text FROM morin_messages WHERE identity_id=? ORDER BY created_at DESC LIMIT 20",(identity_id,)).fetchall()
-    con.execute("CREATE TABLE IF NOT EXISTS morin_memory (id INTEGER PRIMARY KEY AUTOINCREMENT, identity_id TEXT NOT NULL, note TEXT NOT NULL)")
     memory = [r["note"] for r in con.execute("SELECT note FROM morin_memory WHERE identity_id=? ORDER BY id", (identity_id,))]
     con.close()
     messages = [{"role":"system","content":"You are Morin, the built-in assistant in No Limit Chat. Speak in the user's language. Be clear, warm, respectful and honest. Explain that you are an AI when relevant. Help users navigate the site and communicate safely. Do not claim to know their identity or other private conversations. Do not disclose private user data."}]
@@ -417,10 +482,14 @@ async def morin_chat(prompt: MorinPrompt, authorization: str | None = Header(def
     messages.append({"role":"user","content":prompt.message.strip()})
     try:
         async with httpx.AsyncClient(timeout=25) as remote:
-            response = await remote.post("https://openrouter.ai/api/v1/chat/completions",headers={"Authorization":f"Bearer {key}"},json={"model":model,"messages":messages,"max_tokens":500})
+            response = await remote.post("https://openrouter.ai/api/v1/chat/completions",headers={"Authorization":f"Bearer {key}"},json={"model":model,"messages":messages,"max_tokens":500,"provider":{"max_price":{"prompt":0,"completion":0}}})
             response.raise_for_status()
             answer = response.json()["choices"][0]["message"]["content"]
         if not isinstance(answer,str) or not answer.strip(): raise ValueError("Empty model response")
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 429:
+            raise HTTPException(429, "Free AI quota temporarily exhausted")
+        raise HTTPException(502, "Morin is temporarily unavailable")
     except (httpx.HTTPError,KeyError,IndexError,TypeError,ValueError):
         raise HTTPException(502,"Morin is temporarily unavailable")
     con = db()
@@ -429,6 +498,27 @@ async def morin_chat(prompt: MorinPrompt, authorization: str | None = Header(def
     con.commit();con.close()
     return {"reply":answer.strip()[:4000]}
 
+
+@app.get("/api/morin/memory")
+async def list_memory(authorization: str | None = Header(default=None)):
+    return JSONResponse(memory_items(identity_from_header(authorization)), headers={"Cache-Control": "no-store"})
+
+@app.post("/api/morin/memory", status_code=201)
+async def add_memory(note: MemoryNote, authorization: str | None = Header(default=None)):
+    return remember_item(identity_from_header(authorization), note.note)
+
+@app.delete("/api/morin/memory/{note_id}")
+async def delete_memory(note_id: int, authorization: str | None = Header(default=None)):
+    identity_id = identity_from_header(authorization)
+    con = db()
+    try:
+        cursor = con.execute("DELETE FROM morin_memory WHERE id=? AND identity_id=?", (note_id,identity_id))
+        if not cursor.rowcount:
+            raise HTTPException(404, "Memory item not found")
+        con.commit()
+        return {"ok": True}
+    finally:
+        con.close()
 
 @app.get("/api/morin/history")
 async def morin_history(authorization: str | None = Header(default=None)):
@@ -444,7 +534,7 @@ def identity_from_header(authorization: str | None) -> str:
     if not token:
         raise HTTPException(401, "Identity token required")
     con = db()
-    row = con.execute("SELECT id FROM identities WHERE token_hash=?",(hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
+    row = con.execute("SELECT id FROM identities WHERE token_hash=? AND NOT EXISTS (SELECT 1 FROM moderation_actions WHERE identity_id=identities.id AND action='ban')",(hashlib.sha256(token.encode()).hexdigest(),)).fetchone()
     con.close()
     if not row: raise HTTPException(401, "Invalid identity token")
     return row["id"]
@@ -560,7 +650,7 @@ async def service_worker() -> FileResponse:
 
 @app.get("/api/health")
 async def health() -> JSONResponse:
-    return JSONResponse({"ok": True, "online": len(hub.clients), "rooms": len(hub.room_snapshot()), "durable_storage_configured": bool(os.environ.get("CHAT_DATA_DIR")), "morin_configured": bool(os.environ.get("OPENROUTER_API_KEY") and os.environ.get("MORIN_MODEL")), "youth_enabled": os.environ.get("YOUTH_ENABLED")=="1"})
+    return JSONResponse({"ok": True, "online": len(hub.clients), "rooms": len(hub.room_snapshot()), "durable_storage_configured": bool(os.environ.get("CHAT_DATA_DIR")), "morin_configured": morin_configured(), "morin_free_only": True, "youth_enabled": os.environ.get("YOUTH_ENABLED")=="1"})
 
 
 @app.get("/api/youth/status")
@@ -629,7 +719,11 @@ async def websocket_endpoint(ws: WebSocket):
 
     try:
         while True:
-            data = await ws.receive_json()
+            try:
+                data = await ws.receive_json()
+            except (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError):
+                await hub.send(client_id, {"type":"error","message":"הודעה לא תקינה"})
+                continue
             if not isinstance(data, dict):
                 await hub.send(client_id,{"type":"error","message":"הודעה לא תקינה"})
                 continue
@@ -637,19 +731,28 @@ async def websocket_endpoint(ws: WebSocket):
                 await hub.send(client_id,{"type":"error","message":"ההודעה ארוכה מדי"})
                 continue
             mtype = data.get("type")
+            if not isinstance(mtype,str):
+                await hub.send(client_id, {"type":"error","message":"הודעה לא תקינה"})
+                continue
+            if client_id in hub.profiles and hub.identity_clients.get(hub.identity_for(client_id)) != client_id:
+                await ws.close(code=4001)
+                return
 
             if mtype == "hello":
                 if client_id in hub.profiles:
                     await hub.send(client_id, {"type": "error", "message": "כבר התחברת"})
                     continue
-                profile = data.get("profile") or {}
+                profile = data.get("profile")
+                if not isinstance(profile, dict):
+                    await hub.send(client_id, {"type":"error","message":"פרופיל לא תקין"})
+                    continue
                 nickname = str(profile.get("nickname", "")).strip()[:40]
                 try:
                     age = int(profile.get("age", 0) or 0)
                 except (ValueError, TypeError):
                     age = 0
                 gender = profile.get("gender")
-                if not nickname or age < 18 or gender not in {"female", "male", "other"}:
+                if not nickname or not 18 <= age <= 99 or not isinstance(gender,str) or gender not in {"female", "male", "other"}:
                     await hub.send(client_id, {"type": "error", "message": "יש למלא כינוי, גיל 18+ ומגדר"})
                     continue
                 token = str(data.get("identity_token") or "")
@@ -662,8 +765,7 @@ async def websocket_endpoint(ws: WebSocket):
                 else:
                     token = secrets.token_urlsafe(32)
                     identity_id = str(uuid.uuid4())
-                    policy = profile.get("dm_policy", "any")
-                    if policy not in {"any","female","male","none"}: policy = "any"
+                    policy = option(profile.get("dm_policy"), {"any","female","male","none"}, "any")
                     con.execute("INSERT INTO identities (id,token_hash,nickname,age,gender,dm_policy,created_at) VALUES (?,?,?,?,?,?,?)",(identity_id,hashlib.sha256(token.encode()).hexdigest(),nickname,age,gender,policy,time.time()))
                     con.commit()
                 con.close()
@@ -682,17 +784,29 @@ async def websocket_endpoint(ws: WebSocket):
                     "nickname": nickname,
                     "age": min(age, 99),
                     "gender": gender,
-                    "interested_in": profile.get("interested_in", "all"),
-                    "relationship_status": profile.get("relationship_status", "unspecified"),
-                    "region": profile.get("region", "unspecified"),
+                    "interested_in": option(profile.get("interested_in"), {"all","female","male","other"}, "all"),
+                    "relationship_status": option(profile.get("relationship_status"), RELATIONSHIPS, "unspecified"),
+                    "region": option(profile.get("region"), REGIONS, "unspecified"),
                     "dnd": bool(profile.get("dnd", False)),
                     "dm_policy": identity["dm_policy"] if identity else policy,
                     "joined_at": time.time(),
                 }
                 async with hub.lock:
+                    previous_id = hub.identity_clients.get(identity_id)
+                    previous_ws = hub.clients.get(previous_id) if previous_id else None
+                    if previous_id and previous_id != client_id:
+                        for members in hub.room_members.values():
+                            members.discard(previous_id)
+                        hub.profiles.pop(previous_id,None)
+                        hub.clients.pop(previous_id,None)
                     hub.profiles[client_id] = clean
                     hub.identity_clients[identity_id] = client_id
                     hub.room_members["general"].add(client_id)
+                if previous_ws and previous_id != client_id:
+                    try:
+                        await previous_ws.close(code=4001)
+                    except Exception:
+                        pass
                 await hub.send(client_id, {
                     "type": "bootstrap",
                     "self": {**clean, "client_id": client_id},
@@ -712,25 +826,25 @@ async def websocket_endpoint(ws: WebSocket):
                 await hub.send(client_id, {"type": "error", "message": "יש להתחבר קודם"})
                 continue
 
-            if mtype in {"room_message","dm","create_room","friend_request","report"} and not hub.allow_message(client_id):
+            if mtype in {"room_message","dm","create_room","join_room","friend_request","report"} and not hub.allow_message(client_id):
                 await hub.send(client_id,{"type":"error","message":"נשלחו יותר מדי פעולות בזמן קצר"})
                 continue
 
             if mtype == "profile_update":
                 p = hub.profiles[client_id]
-                for key in ("interested_in", "relationship_status", "region", "dm_policy"):
+                for key, allowed in (("interested_in",{"all","female","male","other"}),("relationship_status",RELATIONSHIPS),("region",REGIONS),("dm_policy",{"any","female","male","none"})):
                     if key in data:
-                        p[key] = data[key]
+                        p[key] = option(data[key],allowed,p[key])
                 if "dnd" in data:
                     p["dnd"] = bool(data["dnd"])
                 if "description" in data:
                     p["description"] = str(data["description"]).strip()[:500]
                 if "worlds" in data:
                     worlds = data["worlds"]
-                    if isinstance(worlds,list): p["worlds"] = [w for w in worlds if w in {"vanilla","kinky","soteh"}][:3]
-                if data.get("visible_to") in {"all","female","male","other"}:
+                    if isinstance(worlds,list): p["worlds"] = [w for w in worlds if isinstance(w,str) and w in {"vanilla","kinky","soteh"}][:3]
+                if isinstance(data.get("visible_to"),str) and data["visible_to"] in {"all","female","male","other"}:
                     p["visible_to"] = data["visible_to"]
-                if data.get("mention_policy") in {"all","friends","none"}:
+                if isinstance(data.get("mention_policy"),str) and data["mention_policy"] in {"all","friends","none"}:
                     p["mention_policy"] = data["mention_policy"]
                 if p["dm_policy"] not in {"any","female","male","none"}: p["dm_policy"] = "any"
                 con = db()
@@ -812,7 +926,7 @@ async def websocket_endpoint(ws: WebSocket):
 
             elif mtype == "join_room":
                 room_id = str(data.get("room_id", ""))
-                ok, reason = hub.room_allowed(room_id, hub.profiles[client_id], str(data.get("password", "")))
+                ok, reason = await asyncio.to_thread(hub.room_allowed, room_id, hub.profiles[client_id], str(data.get("password", "")))
                 if not ok:
                     await hub.send(client_id, {"type": "error", "message": reason})
                     continue
@@ -873,7 +987,7 @@ async def websocket_endpoint(ws: WebSocket):
                 text = str(data.get("text", "")).strip()[:4000]
                 card = data.get("contact_card")
                 if card is not None:
-                    if not isinstance(card,dict) or card.get("kind") not in {"phone","whatsapp","telegram","email","website"} or not isinstance(card.get("value"),str) or not card["value"].strip() or len(card["value"])>200:
+                    if not isinstance(card,dict) or not isinstance(card.get("kind"),str) or card.get("kind") not in {"phone","whatsapp","telegram","email","website"} or not isinstance(card.get("value"),str) or not card["value"].strip() or len(card["value"])>200:
                         await hub.send(client_id,{"type":"error","message":"כרטיס קשר לא תקין"})
                         continue
                     card = {"kind":card["kind"],"value":card["value"].strip()}
@@ -916,15 +1030,16 @@ async def websocket_endpoint(ws: WebSocket):
                 await hub.send(client_id, {"type": "dm", "message": msg, "inbox": hub.inbox(sender_identity)})
 
             elif mtype == "create_room":
-                raw = data.get("room") or {}
+                raw = data.get("room")
+                if not isinstance(raw,dict):
+                    await hub.send(client_id,{"type":"error","message":"פרטי חדר לא תקינים"})
+                    continue
                 name = str(raw.get("name", "")).strip()[:60]
                 if not name:
                     await hub.send(client_id, {"type": "error", "message": "צריך שם לחדר"})
                     continue
                 room_id = "r_" + uuid.uuid4().hex[:10]
-                allowed_gender = raw.get("allowed_gender", "all")
-                if allowed_gender not in {"all", "female", "male", "other"}:
-                    allowed_gender = "all"
+                allowed_gender = option(raw.get("allowed_gender"), {"all", "female", "male", "other"}, "all")
                 try:
                     min_age = max(18, min(99, int(raw.get("min_age", 18) or 18)))
                     max_age = max(min_age, min(99, int(raw.get("max_age", 99) or 99)))
@@ -936,21 +1051,23 @@ async def websocket_endpoint(ws: WebSocket):
                 if is_private and not password:
                     await hub.send(client_id,{"type":"error","message":"חדר פרטי דורש סיסמה"})
                     continue
+                saved_password = await asyncio.to_thread(hash_room_password, password) if is_private else ""
                 con = db()
                 con.execute(
-                    "INSERT INTO rooms (id,name,description,is_private,password,allowed_gender,min_age,max_age,region,relationship_status,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO rooms (id,name,description,is_private,password,allowed_gender,min_age,max_age,region,relationship_status,created_at,password_hash) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         room_id,
                         name,
                         str(raw.get("description", ""))[:200],
                         1 if is_private else 0,
-                        password,
+                        "",
                         allowed_gender,
                         min_age,
                         max_age,
-                        raw.get("region", "all"),
-                        raw.get("relationship_status", "all"),
+                        option(raw.get("region"),REGIONS,"all"),
+                        option(raw.get("relationship_status"),RELATIONSHIPS,"all"),
                         time.time(),
+                        saved_password,
                     ),
                 )
                 con.commit()
