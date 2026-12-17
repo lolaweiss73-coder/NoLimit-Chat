@@ -17,7 +17,7 @@ Functional first version of an anonymous, Hebrew-first real-time chat product in
 - Ignore (local/silent), block (bilateral), report.
 - Responsive mobile UI with three tabs.
 - PWA manifest/service worker.
-- Messages are ephemeral/in-memory; room metadata and reports persist in SQLite.
+- Public/private room messages are ephemeral; direct messages, inbox metadata, explicit assistant memory, room metadata, and reports are stored in SQLite.
 
 ## v0.1.2 changes (2026-12-17)
 
@@ -33,6 +33,7 @@ Functional first version of an anonymous, Hebrew-first real-time chat product in
 This repository is the first deployable baseline for No Limit Chat. It is intentionally being put online early so v1 can be built and tested continuously rather than waiting for every v1 feature to be finished first.
 
 ## v1 roadmap already agreed
+This is the historical scope list, not a list of entirely unimplemented features. Persistent DMs/inbox, unread badges, typing indicators, friend requests, and Morin already have MVP implementations; broader completion and end-to-end validation remain.
 - Persistent internal inbox / offline messages, unread badges and read receipts.
 - Typing indicators.
 - Richer profiles and longer descriptions.
