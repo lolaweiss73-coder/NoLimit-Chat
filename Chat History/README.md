@@ -16,3 +16,6 @@ The social network has not been built yet and is not connected to the chat. Ther
 
 ## 2026-12-17 — v0.1.2 development checkpoint
 [Development checkpoint and prioritized backlog](2026-12-17-0.1.2.html). The existing standalone chat was improved directly: reconnect and per-conversation drafts, explicit personal-memory management, free-only AI routing, private-room password migration and validation. The baseline passed 18 Python tests and the updated code passed 24 Python and 3 simulated client tests. A real browser could not be launched in the environment; live AI and deployment remain unverified. No charges were created.
+
+## 2026-12-17 — live AI verification
+[Live provider checkpoint](2026-12-17-live-ai-test.html). OpenRouter key validated with zero spending limit; no free Mistral model found in the live model list. Real request through the local v0.1.2 chat with `openrouter/free` returned HTTP 200 and a Hebrew reply; two history messages persisted in a temporary test database. Railway staging service created and environment variables configured (secret excluded); source attachment rejected and no deployment was created.
