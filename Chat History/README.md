@@ -8,5 +8,8 @@ This directory records development checkpoints. Full conversations and sensitive
 - Documented baseline: MVP 0.1.1, FastAPI, SQLite, WebSocket chat, direct messages, rooms, profile photos, friend requests, reporting, and optional OpenRouter assistant with per-identity history and explicit memory commands.
 - [Last CI run](https://github.com/lolaweiss73-coder/NoLimit-Chat/actions/runs/46248155703) passed on 2026-11-29. Live AI provider not tested by CI. No fresh code tests were run as part of this status review.
 - Railway staging project exists, but currently has no service or deployment.
-- Next: separate reusable chat core and site-specific configuration; enforce site and user isolation; verify an available free model and provider limits; test live provider, persistent storage, and access controls before staging deployment.
+- Next: continue developing the existing standalone chat application as a reusable service with site-specific integration/configuration. Enforce site and user data isolation; verify an available free model and provider limits; test live provider, persistent storage, and access controls before staging deployment.
 - No application code or deployment settings were changed by this review. This index begins on 2026-12-17; it does not represent a complete historical transcript.
+
+### Scope clarification (2026-12-17)
+The social network has not been built yet and is not connected to the chat. There is nothing to separate or extract from it. NoLimit Chat is already the standalone project; develop it directly for eventual integration into multiple websites, including the future NoLimit social network and Yedid Nefesh. No social-network refactor is required. This clarification supersedes any earlier proposed separation step.
