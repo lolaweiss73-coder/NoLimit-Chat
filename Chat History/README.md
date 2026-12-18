@@ -19,3 +19,6 @@ The social network has not been built yet and is not connected to the chat. Ther
 
 ## 2026-12-17 — live AI verification
 [Live provider checkpoint](2026-12-17-live-ai-test.html). OpenRouter key validated with zero spending limit; no free Mistral model found in the live model list. Real request through the local v0.1.2 chat with `openrouter/free` returned HTTP 200 and a Hebrew reply; two history messages persisted in a temporary test database. Railway staging service created and environment variables configured (secret excluded); source attachment rejected and no deployment was created.
+
+## 2026-12-18 — staging deployment
+[Deployment checkpoint and live verification](2026-12-18-staging-deployment.html). Deployed v0.1.2 via a pinned public source archive and Python Docker image without GitHub account linking. Railway deployment SUCCESS; HTTPS, WebSocket, live free AI Hebrew response and two-message history verified. Trial billing $0 at check. Storage is ephemeral, no GitHub push autodeploy, and real-device UI testing remains outstanding.
